@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import { detectKind, expectedKindForMime, expectedKindForName, verifyContent } from '../lib/file-type.js'
+import { MAX_FILE_NAME_CHARS, sanitizeFileName } from '../lib/workspace-file.js'
+import { PAGE_ERROR_PREFIX } from '../extension/page-content.js'
 
 const bytes = value => Buffer.from(value, 'latin1')
 const PDF = bytes('%PDF-1.4\n%\xe2\xe3\xcf\xd3\n1 0 obj')
@@ -109,7 +111,7 @@ describe('verifyContent', () => {
   it('refuses an HTML error page saved as a PDF, naming its title', () => {
     assert.throws(
       () => verifyContent({ fileName: 'invoice.pdf', contentType: 'text/html', data: AMAZON_ERROR }),
-      error => error.message === 'Expected a PDF for invoice.pdf, but received an HTML page titled "Toutes nos excuses". Nothing was saved. The link may have expired or need a sign-in: read it again from the page that lists it.')
+      error => error.message === PAGE_ERROR_PREFIX + 'Expected a PDF for invoice.pdf, but received an HTML page titled "Toutes nos excuses". Nothing was saved. The link may have expired or need a sign-in: read it again from the page that lists it.')
   })
 
   it('trusts the bytes, not the declared type: a real PDF sent as octet-stream or text/html is accepted', () => {
@@ -139,6 +141,13 @@ describe('verifyContent', () => {
   it('adds an extension from the content when the name has none', () => {
     assert.equal(verifyContent({ fileName: 'invoice', contentType: 'application/octet-stream', data: PDF }).fileName, 'invoice.pdf')
     assert.equal(verifyContent({ fileName: 'download', contentType: undefined, data: bytes('\0\x01\x02') }).fileName, 'download')
+  })
+
+  it('fits a detected extension into a name at the length limit', () => {
+    const { fileName } = verifyContent({ fileName: 'a'.repeat(MAX_FILE_NAME_CHARS), contentType: 'application/pdf', data: PDF })
+    assert.equal(fileName.length, MAX_FILE_NAME_CHARS)
+    assert.ok(fileName.endsWith('.pdf'))
+    assert.equal(sanitizeFileName(fileName), fileName)
   })
 
   it('reports an unrecognised binary file under a known extension', () => {
