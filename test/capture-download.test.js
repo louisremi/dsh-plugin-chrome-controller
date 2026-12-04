@@ -276,7 +276,7 @@ describe('dsh_browser_capture_download', () => {
     assert.deepEqual(await readFile(join(root, '.tmp', 'downloads', 'inv.pdf')), pdf)
   })
 
-  it('never saves unconfined when no sandbox backend is usable', async () => {
+  it('fails closed when no sandbox backend is usable and unsafe downloads is off', async () => {
     context = fakePluginContext({ root, noSandboxBackend: true })
     await apply(context)
     const pdf = Buffer.from('%PDF-1.7 confined')
@@ -284,11 +284,50 @@ describe('dsh_browser_capture_download', () => {
       captured: true, source: 'bytes', via: 'download', base64: pdf.toString('base64'), bytes: pdf.length,
       contentType: 'application/pdf', contentDisposition: 'attachment; filename="a.pdf"',
       url: 'https://shop.test/a.pdf', sourceOrigin: 'https://shop.test', navigated: false, also: [],
+      unsafeDownloads: false,
     }))
     const pending = tool().execute({ tabId: 7, selector: 'a' }, exec())
     await answer()
     await assert.rejects(pending, /no sandbox backend is usable/u)
     await assert.rejects(readdir(join(root, '.tmp')), { code: 'ENOENT' })
+  })
+
+  it('writes unconfined and reports it when no backend is usable and unsafe downloads is on', async () => {
+    context = fakePluginContext({ root, noSandboxBackend: true })
+    await apply(context)
+    const pdf = Buffer.from('%PDF-1.7 unconfined')
+    const answer = await pairAndAnswer(context, () => ({
+      captured: true, source: 'bytes', via: 'download', base64: pdf.toString('base64'), bytes: pdf.length,
+      contentType: 'application/pdf', contentDisposition: 'attachment; filename="a.pdf"',
+      url: 'https://shop.test/a.pdf', sourceOrigin: 'https://shop.test', navigated: false, also: [],
+      unsafeDownloads: true,
+    }))
+    const pending = tool().execute({ tabId: 7, selector: 'a' }, exec())
+    await answer()
+    const result = await pending
+    assert.equal(result.saved, true)
+    assert.equal(result.confined, false)
+    assert.equal(result.relativePath, '.tmp/downloads/a.pdf')
+    assert.deepEqual(await readFile(join(root, '.tmp', 'downloads', 'a.pdf')), pdf)
+    // The plugin tried the confined writer before falling back.
+    assert.equal(context.services.sandbox.calls, 2)
+  })
+
+  it('keeps the confined write when a backend is usable even if unsafe downloads is on', async () => {
+    context = fakePluginContext({ root })
+    await apply(context)
+    const pdf = Buffer.from('%PDF-1.7 confined')
+    const answer = await pairAndAnswer(context, () => ({
+      captured: true, source: 'bytes', via: 'download', base64: pdf.toString('base64'), bytes: pdf.length,
+      contentType: 'application/pdf', contentDisposition: 'attachment; filename="a.pdf"',
+      url: 'https://shop.test/a.pdf', sourceOrigin: 'https://shop.test', navigated: false, also: [],
+      unsafeDownloads: true,
+    }))
+    const pending = tool().execute({ tabId: 7, selector: 'a' }, exec())
+    await answer()
+    const result = await pending
+    assert.equal(result.saved, true)
+    assert.equal(result.confined, true)
   })
 
   it('refuses to save under a read-only session file policy', async () => {
@@ -345,6 +384,9 @@ describe('dsh_browser_capture_download', () => {
       [{ settled: true, saved: true, removed: 0, leftInDownloads: 2 }, { leftInDownloads: 2 }],
       [{ settled: false, reason: 'the capture was already settled, most likely after its wait expired' },
         { leftInDownloads: 'unknown', cleanup: 'the capture was already settled, most likely after its wait expired' }],
+      // A settled reply that does not say what it left is not evidence of a
+      // clean Downloads folder.
+      [{ settled: true }, { leftInDownloads: 'unknown', cleanup: 'the extension did not report what it left in Downloads' }],
     ]) {
       context = fakePluginContext({ root })
       await apply(context)
@@ -366,19 +408,107 @@ describe('dsh_browser_capture_download', () => {
     }
   })
 
-  it('reports a failed save so the extension resumes the paused download', async () => {
+  it('reports a failed save so the extension resumes the paused download, and says what was resumed', async () => {
     context = fakePluginContext({ root })
     await apply(context)
     const notPdf = Buffer.from('<html>not a pdf</html>')
     const server = await pairAndServe(command => command.method === 'page.captureDownload'
       ? { ...capturedPdf(notPdf), contentType: 'application/pdf', contentDisposition: 'attachment; filename="a.exe"' }
-      : { settled: true })
+      : { settled: true, saved: false, removed: 0, leftInDownloads: 1 })
     try {
-      await assert.rejects(tool().execute({ tabId: 7, selector: 'a', filename: 'a.pdf' }, exec()))
+      const error = await tool().execute({ tabId: 7, selector: 'a', filename: 'a.pdf' }, exec())
+        .then(() => undefined, failure => failure)
       const finish = server.seen.find(command => command.method === 'page.captureDownloadFinish')
       assert.deepEqual(finish?.params, { captureId: 'cap-1', saved: false })
+      // The save fails, but the paused download is now in Downloads: the model
+      // must be told instead of receiving only the save error.
+      assert.match(error.message, /1 Chrome download\(s\) were resumed into Downloads\./u)
+      assert.doesNotMatch(error.message, /https:\/\/|cap-1|token=/u)
     } finally {
       await server.stop()
     }
+  })
+
+  it('reports a dialog that interrupts the capture without saving or settling twice', async () => {
+    context = fakePluginContext({ root })
+    await apply(context)
+    // The dialog question is answered in-process; the extension answers the
+    // inspect and respond commands, as the real one does.
+    context.services.userQuestions = {
+      async ask({ questions }) {
+        return { answers: [{ id: questions[0].id, selected: ['Cancel'] }] }
+      },
+    }
+    const server = await pairAndServe(command => {
+      if (command.method === 'page.captureDownload') return { blockedByDialog: 'd1' }
+      if (command.method === 'page.dialogInspect') {
+        return {
+          status: 'open',
+          dialog: { id: 'd1', type: 'confirm', origin: 'https://shop.test', message: 'Leave the page?' },
+        }
+      }
+      if (command.method === 'page.dialogRespond') return { status: 'dismissed' }
+      return {}
+    })
+    try {
+      const result = await tool().execute({ tabId: 7, selector: '#download' }, exec())
+      assert.equal(result.interrupted, true)
+      assert.equal(result.status, 'dialog_handled')
+      assert.equal(result.resolution, 'dismissed')
+      // A handled dialog can let the click continue: no file was saved, nothing
+      // was captured, and a later download is not tracked.
+      assert.equal('saved' in result, false)
+      assert.equal('captured' in result, false)
+      assert.equal(result.leftInDownloads, 'unknown')
+      assert.match(result.cleanup, /download the click starts afterwards is not tracked/u)
+      const methods = server.seen.map(command => command.method)
+      assert.ok(methods.includes('page.dialogInspect'))
+      assert.ok(methods.includes('page.dialogRespond'))
+      assert.equal(methods.includes('page.fetchFile'), false)
+      assert.equal(methods.includes('page.captureDownloadFinish'), false, 'the extension already settled the abort')
+      await assert.rejects(readdir(join(root, '.tmp')), { code: 'ENOENT' })
+    } finally {
+      await server.stop()
+    }
+  })
+
+  it('saves nothing and names only the origin when the credentialed retry is refused', async () => {
+    context = fakePluginContext({ root, approvals: ['rejected'] })
+    await apply(context)
+    const answer = await pairAndAnswer(context, command => {
+      if (command.method === 'page.captureDownload') {
+        return {
+          captured: true,
+          source: 'url',
+          via: 'download',
+          url: 'https://shop.test/secret/dl?id=42',
+          contentType: '',
+          sourceOrigin: 'https://shop.test',
+          navigated: false,
+          also: [],
+          captureId: 'cap-refused',
+        }
+      }
+      if (command.method === 'page.fetchFile') {
+        return {
+          tabId: 7,
+          needsApproval: 'cors-retry',
+          url: 'https://shop.test/secret/dl?id=42',
+          retryToken: 'retry-secret',
+        }
+      }
+      return { settled: true, saved: false }
+    })
+    const pending = tool().execute({ tabId: 7, selector: '#download' }, exec())
+    pending.catch(() => {})
+    assert.equal((await answer()).method, 'page.captureDownload')
+    assert.equal((await answer()).method, 'page.fetchFile')
+    // The refusal must still be reported, so the extension resumes the download.
+    const finish = await answer()
+    const error = await pending.then(() => undefined, failure => failure)
+    assert.match(error.message, /credentialed request to https:\/\/shop\.test\. Nothing was saved/u)
+    assert.doesNotMatch(error.message, /dl\?id=42|retry-secret/u)
+    assert.deepEqual(finish.params, { captureId: 'cap-refused', saved: false })
+    await assert.rejects(readdir(join(root, '.tmp')), { code: 'ENOENT' })
   })
 })
